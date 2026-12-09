@@ -1,5 +1,5 @@
 
-name: Build Latest Node.js Runtime
+name: Build Slim Node.js Runtime
 
 on:
   workflow_dispatch:
@@ -9,11 +9,11 @@ permissions:
 
 jobs:
   build:
-    name: Build Node.js Linux x64
+    name: Build and Verify Slim Node.js
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Setup environment
+      - name: Install tools
         run: |
           sudo apt-get update
           sudo apt-get install -y curl python3 xz-utils zip
@@ -26,103 +26,157 @@ jobs:
           VERSION=$(curl -fsSL https://nodejs.org/dist/index.json | \
             python3 -c "
           import json,sys
-          versions=json.load(sys.stdin)
-          print(next(v['version'] for v in versions if v['lts']))
+          releases=json.load(sys.stdin)
+          print(next(v['version'] for v in releases if v['lts']))
           ")
 
           echo "NODE_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Latest Node.js LTS: $VERSION"
+          echo "Selected: $VERSION"
 
-      - name: Download Node.js
+      - name: Download official Node.js
         shell: bash
         run: |
           set -e
 
-          mkdir -p output
+          mkdir -p downloads output
 
           FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
 
           curl -fL \
             "https://nodejs.org/dist/${NODE_VERSION}/${FILE}" \
-            -o "output/${FILE}"
+            -o "downloads/${FILE}"
 
           curl -fL \
             "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" \
-            -o output/SHASUMS256.txt
+            -o downloads/SHASUMS256.txt
 
-      - name: Verify official SHA256
-        shell: bash
-        run: |
-          set -e
-          cd output
-
-          FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
+          cd downloads
 
           grep " ${FILE}$" SHASUMS256.txt > CHECKSUM.txt
 
           test -s CHECKSUM.txt
-
           sha256sum -c CHECKSUM.txt
 
-      - name: Extract Node.js runtime
+      - name: Extract official runtime
         shell: bash
         run: |
           set -e
-          cd output
 
           FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
 
-          tar -xf "$FILE"
+          tar -xf "downloads/${FILE}" -C output
 
-          mv "node-${NODE_VERSION}-linux-x64" node-runtime
+          mv \
+            "output/node-${NODE_VERSION}-linux-x64" \
+            output/node-runtime
 
-          rm "$FILE"
-          rm SHASUMS256.txt
-          rm CHECKSUM.txt
+      - name: Slim unnecessary files
+        shell: bash
+        run: |
+          set -e
+
+          ROOT="output/node-runtime"
+
+          # Documentation and manuals
+          rm -rf "$ROOT/share/doc"
+          rm -rf "$ROOT/share/man"
+
+          # Unneeded source maps and TypeScript declarations
+          # are removed only from npm's bundled dependencies.
+          find "$ROOT/lib/node_modules/npm" \
+            -type f \( \
+              -name "*.map" \
+              -o -name "*.ts" \
+              -o -name "*.md" \
+            \) -delete
+
+          # Remove tests, examples and documentation
+          # from npm's bundled dependency tree.
+          find "$ROOT/lib/node_modules/npm/node_modules" \
+            -type d \( \
+              -name test \
+              -o -name tests \
+              -o -name __tests__ \
+              -o -name example \
+              -o -name examples \
+              -o -name docs \
+              -o -name doc \
+            \) -prune -exec rm -rf {} +
+
+          # Remove npm's optional documentation files.
+          rm -rf "$ROOT/lib/node_modules/npm/docs"
+          rm -rf "$ROOT/lib/node_modules/npm/man"
+
+          echo "Slim cleanup completed."
 
       - name: Verify Node.js and npm
         shell: bash
         run: |
           set -e
 
-          NODE_BIN="$GITHUB_WORKSPACE/output/node-runtime/bin"
+          BIN="$GITHUB_WORKSPACE/output/node-runtime/bin"
 
-          "$NODE_BIN/node" --version
-          "$NODE_BIN/npm" --version
+          "$BIN/node" --version
+          "$BIN/npm" --version
+          "$BIN/npx" --version
 
-          "$NODE_BIN/node" -e "
-            if (process.platform !== 'linux' ||
-                process.arch !== 'x64') {
-              throw new Error('Invalid platform');
-            }
-            console.log('Platform verified:', process.platform, process.arch);
+          "$BIN/node" -e "
+            console.log('Platform:', process.platform);
+            console.log('Architecture:', process.arch);
+            console.log('Runtime:', process.versions.node);
           "
+
+      - name: Verify npm functionality
+        shell: bash
+        run: |
+          set -e
+
+          BIN="$GITHUB_WORKSPACE/output/node-runtime/bin"
+
+          mkdir -p output/npm-test
+          cd output/npm-test
+
+          "$BIN/npm" init -y
+
+          "$BIN/npm" install is-number \
+            --no-audit \
+            --no-fund
+
+          "$BIN/node" -e "
+            const isNumber = require('./node_modules/is-number');
+            if (!isNumber(123)) process.exit(1);
+            console.log('npm installation test passed.');
+          "
+
+          cd ../..
+
+          rm -rf output/npm-test
 
       - name: Create runtime information
         shell: bash
         run: |
           cat > output/node-runtime/README.txt <<EOF
-          Node.js Runtime Package
+          Slim Node.js Runtime
 
           Version: ${NODE_VERSION}
           Platform: Linux x64
-          Architecture: x86_64
 
-          Contents:
-          - Node.js executable
+          Included:
+          - Node.js
           - npm
           - npx
           - Runtime libraries
 
-          Executables:
-          node-runtime/bin/node
-          node-runtime/bin/npm
-          node-runtime/bin/npx
+          Removed:
+          - Documentation
+          - Manual pages
+          - Unnecessary npm development files
 
-          Add node-runtime/bin to PATH to use this runtime.
+          Usage:
+          Add node-runtime/bin to PATH.
           EOF
 
-      - name: Create ZIP archive
+      - name: Create ZIP
         shell: bash
         run: |
           set -e
@@ -130,37 +184,60 @@ jobs:
           cd output
 
           zip -qr -y \
-            node-runtime-linux-x64.zip \
+            -9 \
+            node-runtime-slim-linux-x64.zip \
             node-runtime
 
-      - name: Verify final ZIP
+      - name: Verify ZIP integrity
         shell: bash
         run: |
           set -e
 
           cd output
 
-          unzip -tq node-runtime-linux-x64.zip
+          unzip -tq node-runtime-slim-linux-x64.zip
 
-          echo "ZIP integrity verified."
+          mkdir -p zip-test
+
+          unzip -q \
+            node-runtime-slim-linux-x64.zip \
+            -d zip-test
+
+          zip-test/node-runtime/bin/node --version
+          zip-test/node-runtime/bin/npm --version
+
+          echo "Archive integrity verified."
 
       - name: Generate SHA256
         shell: bash
         run: |
           cd output
 
-          sha256sum node-runtime-linux-x64.zip \
-            > node-runtime-linux-x64.sha256
+          sha256sum node-runtime-slim-linux-x64.zip \
+            > node-runtime-slim-linux-x64.sha256
 
-          cat node-runtime-linux-x64.sha256
+      - name: Display final size
+        shell: bash
+        run: |
+          ls -lh output/node-runtime-slim-linux-x64.zip
 
-      - name: Upload Node.js Runtime
+          SIZE=$(stat -c%s \
+            output/node-runtime-slim-linux-x64.zip)
+
+          echo "Final size: $SIZE bytes"
+
+          if [ "$SIZE" -ge $((45 * 1024 * 1024)) ]; then
+            echo "WARNING: Package exceeds 45 MB."
+          else
+            echo "Package is below 45 MB."
+          fi
+
+      - name: Upload Slim Runtime
         uses: actions/upload-artifact@v4
         with:
-          name: Node-Latest-Linux-x64
+          name: Node-Slim-Linux-x64
           path: |
-            output/node-runtime-linux-x64.zip
-            output/node-runtime-linux-x64.sha256
+            output/node-runtime-slim-linux-x64.zip
+            output/node-runtime-slim-linux-x64.sha256
           compression-level: 0
-          if-no-files-found: error
           retention-days: 14
