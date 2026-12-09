@@ -1,5 +1,5 @@
 
-name: Build Slim Node.js Runtime
+name: Build Node.js Binary Only
 
 on:
   workflow_dispatch:
@@ -9,14 +9,14 @@ permissions:
 
 jobs:
   build:
-    name: Build and Verify Slim Node.js
+    name: Build Minimal Node.js Runtime
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Install tools
+      - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl python3 xz-utils zip
+          sudo apt-get install -y curl python3 xz-utils zip unzip binutils
 
       - name: Detect latest Node.js LTS
         shell: bash
@@ -31,7 +31,7 @@ jobs:
           ")
 
           echo "NODE_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Selected: $VERSION"
+          echo "Selected Node.js: $VERSION"
 
       - name: Download official Node.js
         shell: bash
@@ -57,187 +57,115 @@ jobs:
           test -s CHECKSUM.txt
           sha256sum -c CHECKSUM.txt
 
-      - name: Extract official runtime
+      - name: Extract only Node executable
         shell: bash
         run: |
           set -e
 
           FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
 
-          tar -xf "downloads/${FILE}" -C output
+          tar -xJf "downloads/${FILE}" \
+            --strip-components=2 \
+            -C output \
+            "node-${NODE_VERSION}-linux-x64/bin/node"
 
-          mv \
-            "output/node-${NODE_VERSION}-linux-x64" \
-            output/node-runtime
+          test -f output/node
+          chmod 755 output/node
 
-      - name: Slim unnecessary files
+      - name: Optimize executable
         shell: bash
         run: |
           set -e
 
-          ROOT="output/node-runtime"
+          # Remove unnecessary symbol information.
+          strip --strip-unneeded output/node
 
-          # Documentation and manuals
-          rm -rf "$ROOT/share/doc"
-          rm -rf "$ROOT/share/man"
+          chmod 755 output/node
 
-          # Unneeded source maps and TypeScript declarations
-          # are removed only from npm's bundled dependencies.
-          find "$ROOT/lib/node_modules/npm" \
-            -type f \( \
-              -name "*.map" \
-              -o -name "*.ts" \
-              -o -name "*.md" \
-            \) -delete
-
-          # Remove tests, examples and documentation
-          # from npm's bundled dependency tree.
-          find "$ROOT/lib/node_modules/npm/node_modules" \
-            -type d \( \
-              -name test \
-              -o -name tests \
-              -o -name __tests__ \
-              -o -name example \
-              -o -name examples \
-              -o -name docs \
-              -o -name doc \
-            \) -prune -exec rm -rf {} +
-
-          # Remove npm's optional documentation files.
-          rm -rf "$ROOT/lib/node_modules/npm/docs"
-          rm -rf "$ROOT/lib/node_modules/npm/man"
-
-          echo "Slim cleanup completed."
-
-      - name: Verify Node.js and npm
+      - name: Verify Node.js executable
         shell: bash
         run: |
           set -e
 
-          BIN="$GITHUB_WORKSPACE/output/node-runtime/bin"
+          output/node --version
 
-          "$BIN/node" --version
-          "$BIN/npm" --version
-          "$BIN/npx" --version
-
-          "$BIN/node" -e "
+          output/node -e "
+            console.log('Node.js:', process.version);
             console.log('Platform:', process.platform);
             console.log('Architecture:', process.arch);
-            console.log('Runtime:', process.versions.node);
+
+            if (process.platform !== 'linux' ||
+                process.arch !== 'x64') {
+              process.exit(1);
+            }
           "
 
-      - name: Verify npm functionality
+      - name: Check shared library dependencies
         shell: bash
         run: |
           set -e
 
-          BIN="$GITHUB_WORKSPACE/output/node-runtime/bin"
+          ldd output/node | tee output/DEPENDENCIES.txt
 
-          mkdir -p output/npm-test
-          cd output/npm-test
+          if grep -q "not found" output/DEPENDENCIES.txt; then
+            echo "Missing system libraries detected."
+            exit 1
+          fi
 
-          "$BIN/npm" init -y
-
-          "$BIN/npm" install is-number \
-            --no-audit \
-            --no-fund
-
-          "$BIN/node" -e "
-            const isNumber = require('./node_modules/is-number');
-            if (!isNumber(123)) process.exit(1);
-            console.log('npm installation test passed.');
-          "
-
-          cd ../..
-
-          rm -rf output/npm-test
-
-      - name: Create runtime information
-        shell: bash
-        run: |
-          cat > output/node-runtime/README.txt <<EOF
-          Slim Node.js Runtime
-
-          Version: ${NODE_VERSION}
-          Platform: Linux x64
-
-          Included:
-          - Node.js
-          - npm
-          - npx
-          - Runtime libraries
-
-          Removed:
-          - Documentation
-          - Manual pages
-          - Unnecessary npm development files
-
-          Usage:
-          Add node-runtime/bin to PATH.
-          EOF
-
-      - name: Create ZIP
+      - name: Create minimal ZIP
         shell: bash
         run: |
           set -e
 
           cd output
 
-          zip -qr -y \
-            -9 \
-            node-runtime-slim-linux-x64.zip \
-            node-runtime
+          zip -9 node-linux-x64.zip node
 
-      - name: Verify ZIP integrity
-        shell: bash
-        run: |
-          set -e
+          unzip -tq node-linux-x64.zip
 
-          cd output
+          mkdir -p verify
+          unzip -q node-linux-x64.zip -d verify
 
-          unzip -tq node-runtime-slim-linux-x64.zip
+          chmod 755 verify/node
 
-          mkdir -p zip-test
+          ./verify/node --version
 
-          unzip -q \
-            node-runtime-slim-linux-x64.zip \
-            -d zip-test
+          test "$(find verify -type f | wc -l)" -eq 1
 
-          zip-test/node-runtime/bin/node --version
-          zip-test/node-runtime/bin/npm --version
-
-          echo "Archive integrity verified."
+          echo "Minimal executable archive verified."
 
       - name: Generate SHA256
         shell: bash
         run: |
           cd output
 
-          sha256sum node-runtime-slim-linux-x64.zip \
-            > node-runtime-slim-linux-x64.sha256
+          sha256sum node-linux-x64.zip \
+            > node-linux-x64.sha256
 
-      - name: Display final size
+      - name: Check package size
         shell: bash
         run: |
-          ls -lh output/node-runtime-slim-linux-x64.zip
+          SIZE=$(stat -c%s output/node-linux-x64.zip)
 
-          SIZE=$(stat -c%s \
-            output/node-runtime-slim-linux-x64.zip)
+          echo "Final ZIP size:"
+          ls -lh output/node-linux-x64.zip
 
-          echo "Final size: $SIZE bytes"
+          echo "Size in bytes: $SIZE"
 
           if [ "$SIZE" -ge $((45 * 1024 * 1024)) ]; then
-            echo "WARNING: Package exceeds 45 MB."
-          else
-            echo "Package is below 45 MB."
+            echo "ERROR: Runtime exceeds 45 MB."
+            exit 1
           fi
 
-      - name: Upload Slim Runtime
+          echo "Runtime is below 45 MB."
+
+      - name: Upload Node.js Binary
         uses: actions/upload-artifact@v4
         with:
-          name: Node-Slim-Linux-x64
+          name: Node-Binary-Linux-x64
           path: |
-            output/node-runtime-slim-linux-x64.zip
-            output/node-runtime-slim-linux-x64.sha256
+            output/node-linux-x64.zip
+            output/node-linux-x64.sha256
+            output/DEPENDENCIES.txt
           compression-level: 0
           retention-days: 14
