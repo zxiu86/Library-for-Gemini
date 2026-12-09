@@ -1,5 +1,5 @@
 
-name: Build Gemini Node Modules
+name: Build Gemini Node Modules - Split Edition
 
 on:
   workflow_dispatch:
@@ -9,7 +9,6 @@ permissions:
 
 jobs:
   build:
-    name: Install Dependencies - Linux x64
     runs-on: ubuntu-24.04
 
     steps:
@@ -20,10 +19,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: ''
 
       - name: Create package.json
-        shell: bash
         run: |
           cat > package.json <<'EOF'
           {
@@ -62,92 +59,198 @@ jobs:
           }
           EOF
 
-      - name: Install all dependencies
+      - name: Install dependencies
         run: |
-          npm install \
-            --include=dev \
-            --include=optional \
-            --no-audit \
-            --no-fund
+          npm install --include=dev --include=optional --no-audit --no-fund
 
-      - name: Verify environment
+      - name: Verify installation
         run: |
-          echo "Node:"
           node --version
-
-          echo "NPM:"
           npm --version
-
-          echo "Platform:"
           node -p "process.platform + ' ' + process.arch"
-
-          echo "Installed packages:"
           npm ls --depth=0
 
-      - name: Verify required packages
+      - name: Split packages without splitting libraries
         run: |
-          node --input-type=module <<'EOF'
-          import fs from 'node:fs';
+          python3 <<'PY'
+          import os
+          import shutil
 
-          const pkg = JSON.parse(
-            fs.readFileSync('package.json', 'utf8')
-          );
+          source = "node_modules"
+          base = "staging"
 
-          const required = [
-            ...Object.keys(pkg.dependencies),
-            ...Object.keys(pkg.devDependencies)
-          ];
+          os.makedirs(base, exist_ok=True)
 
-          const missing = required.filter(name =>
-            !fs.existsSync(`node_modules/${name}/package.json`)
-          );
+          for part in ("part1", "part2"):
+              os.makedirs(f"{base}/{part}/node_modules", exist_ok=True)
 
-          if (missing.length) {
-            console.error('Missing:', missing);
-            process.exit(1);
-          }
+          def size(path):
+              if os.path.islink(path):
+                  return os.lstat(path).st_size
+              if os.path.isfile(path):
+                  return os.path.getsize(path)
 
-          console.log(`Verified ${required.length} direct packages.`);
-          EOF
+              total = 0
+              for root, dirs, files in os.walk(path, followlinks=False):
+                  for name in dirs + files:
+                      p = os.path.join(root, name)
+                      total += os.lstat(p).st_size
+              return total
 
-      - name: Package node_modules
+          units = []
+
+          for name in sorted(os.listdir(source)):
+              src = os.path.join(source, name)
+
+              if name == ".bin" or name == ".package-lock.json":
+                  units.append((name, size(src), 0))
+                  continue
+
+              if name.startswith("@") and os.path.isdir(src):
+                  for package in sorted(os.listdir(src)):
+                      rel = f"{name}/{package}"
+                      path = os.path.join(source, rel)
+                      units.append((rel, size(path), None))
+
+                  continue
+
+              units.append((name, size(src), None))
+
+          # Keep package directories intact.
+          # Balance packages between the two parts.
+          totals = [0, 0]
+          assigned = []
+
+          for rel, amount, fixed in sorted(
+              units, key=lambda x: x[1], reverse=True
+          ):
+              if fixed is not None:
+                  target = fixed
+              else:
+                  target = 0 if totals[0] <= totals[1] else 1
+
+              totals[target] += amount
+              assigned.append((rel, target))
+
+          def copy_item(src, dst):
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+
+              if os.path.islink(src):
+                  os.symlink(os.readlink(src), dst)
+              elif os.path.isdir(src):
+                  shutil.copytree(src, dst, symlinks=True)
+              else:
+                  shutil.copy2(src, dst)
+
+          for rel, target in assigned:
+              src = os.path.join(source, rel)
+              dst = os.path.join(
+                  base,
+                  "part1" if target == 0 else "part2",
+                  "node_modules",
+                  rel
+              )
+              copy_item(src, dst)
+
+          # Project metadata belongs to part 1.
+          for name in ("package.json", "package-lock.json"):
+              shutil.copy2(
+                  name,
+                  os.path.join(base, "part1", name)
+              )
+
+          with open("README.txt", "w") as f:
+              f.write(
+                  "Gemini Node Modules\n"
+                  "Platform: Linux x64\n"
+                  "Node.js: 24\n\n"
+                  "Extract both ZIP files into the same project root.\n"
+                  "Both archives preserve the node_modules directory structure.\n"
+              )
+
+          shutil.copy2("README.txt", f"{base}/part1/README.txt")
+
+          print("Package distribution:")
+          for rel, target in assigned:
+              print(f"Part {target + 1}: {rel}")
+
+          print("Estimated sizes:", totals)
+          PY
+
+      - name: Create independent ZIP archives
         run: |
           mkdir -p output
 
-          cat > README.txt <<'EOF'
-          Gemini Node.js Dependency Pack
+          (
+            cd staging/part1
+            zip -qr -y "$GITHUB_WORKSPACE/output/gemini-part-1.zip" \
+              node_modules package.json package-lock.json README.txt
+          )
 
-          Platform: Linux x64
-          Node.js: 24
-          Package manager: npm
+          (
+            cd staging/part2
+            zip -qr -y "$GITHUB_WORKSPACE/output/gemini-part-2.zip" \
+              node_modules
+          )
 
-          Contains:
-          - node_modules
-          - package.json
-          - package-lock.json
+      - name: Verify ZIP integrity and combined structure
+        run: |
+          set -e
 
-          This package is intended for a compatible
-          Linux x64 Node.js environment.
-          EOF
+          unzip -tq output/gemini-part-1.zip
+          unzip -tq output/gemini-part-2.zip
 
-          zip -qr output/gemini-node-modules-linux-x64.zip \
-            node_modules \
-            package.json \
-            package-lock.json \
-            README.txt
+          mkdir -p output/verify
 
-          sha256sum output/gemini-node-modules-linux-x64.zip \
-            > output/SHA256SUMS.txt
+          unzip -q output/gemini-part-1.zip -d output/verify
+          unzip -q output/gemini-part-2.zip -d output/verify
 
-          du -sh node_modules
-          ls -lh output/
+          diff -qr node_modules output/verify/node_modules
 
-      - name: Upload final package
+          cmp package.json output/verify/package.json
+          cmp package-lock.json output/verify/package-lock.json
+
+          echo "Both ZIP files passed integrity and merge tests."
+
+      - name: Enforce 45 MB limit
+        run: |
+          LIMIT=$((45 * 1024 * 1024))
+
+          for file in output/gemini-part-*.zip; do
+            SIZE=$(stat -c%s "$file")
+
+            echo "$file: $SIZE bytes"
+
+            if [ "$SIZE" -ge "$LIMIT" ]; then
+              echo "ERROR: Archive exceeds 45 MB."
+              exit 1
+            fi
+          done
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd output
+          sha256sum gemini-part-1.zip > gemini-part-1.sha256
+          sha256sum gemini-part-2.zip > gemini-part-2.sha256
+
+      - name: Upload Part 1
         uses: actions/upload-artifact@v4
         with:
-          name: gemini-node-modules-linux-x64
+          name: Gemini-Part-1
           path: |
-            output/gemini-node-modules-linux-x64.zip
-            output/SHA256SUMS.txt
+            output/gemini-part-1.zip
+            output/gemini-part-1.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Part 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gemini-Part-2
+          path: |
+            output/gemini-part-2.zip
+            output/gemini-part-2.sha256
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
