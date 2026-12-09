@@ -9,10 +9,16 @@ permissions:
 
 jobs:
   build:
+    name: Build Node.js Linux x64
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Download latest Node.js LTS
+      - name: Setup environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl python3 xz-utils zip
+
+      - name: Detect latest Node.js LTS
         shell: bash
         run: |
           set -e
@@ -24,51 +30,129 @@ jobs:
           print(next(v['version'] for v in versions if v['lts']))
           ")
 
-          echo "Selected Node.js: $VERSION"
+          echo "NODE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Latest Node.js LTS: $VERSION"
+
+      - name: Download Node.js
+        shell: bash
+        run: |
+          set -e
 
           mkdir -p output
 
-          curl -fL \
-            "https://nodejs.org/dist/${VERSION}/node-${VERSION}-linux-x64.tar.xz" \
-            -o output/node-linux-x64.tar.xz
+          FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
 
           curl -fL \
-            "https://nodejs.org/dist/${VERSION}/SHASUMS256.txt" \
+            "https://nodejs.org/dist/${NODE_VERSION}/${FILE}" \
+            -o "output/${FILE}"
+
+          curl -fL \
+            "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" \
             -o output/SHASUMS256.txt
 
+      - name: Verify official SHA256
+        shell: bash
+        run: |
+          set -e
           cd output
 
-          grep "node-${VERSION}-linux-x64.tar.xz" SHASUMS256.txt \
-            > CHECKSUM.txt
+          FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
+
+          grep " ${FILE}$" SHASUMS256.txt > CHECKSUM.txt
+
+          test -s CHECKSUM.txt
 
           sha256sum -c CHECKSUM.txt
 
-          tar -xf node-linux-x64.tar.xz
+      - name: Extract Node.js runtime
+        shell: bash
+        run: |
+          set -e
+          cd output
 
-          mv "node-${VERSION}-linux-x64" node-runtime
+          FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
 
-          rm node-linux-x64.tar.xz
+          tar -xf "$FILE"
+
+          mv "node-${NODE_VERSION}-linux-x64" node-runtime
+
+          rm "$FILE"
           rm SHASUMS256.txt
           rm CHECKSUM.txt
 
-          cat > node-runtime/README.txt <<EOF
-          Node.js Runtime
-          Version: ${VERSION}
+      - name: Verify Node.js and npm
+        shell: bash
+        run: |
+          set -e
+
+          NODE_BIN="$GITHUB_WORKSPACE/output/node-runtime/bin"
+
+          "$NODE_BIN/node" --version
+          "$NODE_BIN/npm" --version
+
+          "$NODE_BIN/node" -e "
+            if (process.platform !== 'linux' ||
+                process.arch !== 'x64') {
+              throw new Error('Invalid platform');
+            }
+            console.log('Platform verified:', process.platform, process.arch);
+          "
+
+      - name: Create runtime information
+        shell: bash
+        run: |
+          cat > output/node-runtime/README.txt <<EOF
+          Node.js Runtime Package
+
+          Version: ${NODE_VERSION}
           Platform: Linux x64
           Architecture: x86_64
 
-          Contains Node.js and npm.
+          Contents:
+          - Node.js executable
+          - npm
+          - npx
+          - Runtime libraries
+
+          Executables:
+          node-runtime/bin/node
+          node-runtime/bin/npm
+          node-runtime/bin/npx
+
+          Add node-runtime/bin to PATH to use this runtime.
           EOF
 
-          zip -qr node-runtime-linux-x64.zip node-runtime
+      - name: Create ZIP archive
+        shell: bash
+        run: |
+          set -e
+
+          cd output
+
+          zip -qr -y \
+            node-runtime-linux-x64.zip \
+            node-runtime
+
+      - name: Verify final ZIP
+        shell: bash
+        run: |
+          set -e
+
+          cd output
+
+          unzip -tq node-runtime-linux-x64.zip
+
+          echo "ZIP integrity verified."
+
+      - name: Generate SHA256
+        shell: bash
+        run: |
+          cd output
 
           sha256sum node-runtime-linux-x64.zip \
             > node-runtime-linux-x64.sha256
 
-      - name: Verify runtime
-        run: |
-          cd output
-          unzip -tq node-runtime-linux-x64.zip
+          cat node-runtime-linux-x64.sha256
 
       - name: Upload Node.js Runtime
         uses: actions/upload-artifact@v4
@@ -78,4 +162,5 @@ jobs:
             output/node-runtime-linux-x64.zip
             output/node-runtime-linux-x64.sha256
           compression-level: 0
+          if-no-files-found: error
           retention-days: 14
