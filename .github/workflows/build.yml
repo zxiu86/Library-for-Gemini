@@ -1,5 +1,4 @@
-
-name: Build Node.js Binary Only
+name: Build JSCAD Runtime
 
 on:
   workflow_dispatch:
@@ -9,163 +8,53 @@ permissions:
 
 jobs:
   build:
-    name: Build Minimal Node.js Runtime
     runs-on: ubuntu-24.04
-
     steps:
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl python3 xz-utils zip unzip binutils
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          architecture: x64
 
-      - name: Detect latest Node.js LTS
+      - name: Prepare runtime
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
+          mkdir -p jscad-runtime
+          cp "$(command -v node)" jscad-runtime/node
+          chmod 755 jscad-runtime/node
 
-          VERSION=$(curl -fsSL https://nodejs.org/dist/index.json | \
-            python3 -c "
-          import json,sys
-          releases=json.load(sys.stdin)
-          print(next(v['version'] for v in releases if v['lts']))
-          ")
+          npm install --prefix jscad-runtime \
+            --omit=dev --no-audit --no-fund \
+            @jscad/modeling
 
-          echo "NODE_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Selected Node.js: $VERSION"
-
-      - name: Download official Node.js
+      - name: Test runtime and modeling
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
+          cd jscad-runtime
+          ./node --version
+          ./node -e '
+            const { primitives } = require("@jscad/modeling");
+            const cube = primitives.cube({ size: 10 });
+            if (!cube) process.exit(1);
+            console.log("JSCAD modeling works");
+          '
 
-          mkdir -p downloads output
-
-          FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
-
-          curl -fL \
-            "https://nodejs.org/dist/${NODE_VERSION}/${FILE}" \
-            -o "downloads/${FILE}"
-
-          curl -fL \
-            "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" \
-            -o downloads/SHASUMS256.txt
-
-          cd downloads
-
-          grep " ${FILE}$" SHASUMS256.txt > CHECKSUM.txt
-
-          test -s CHECKSUM.txt
-          sha256sum -c CHECKSUM.txt
-
-      - name: Extract only Node executable
+      - name: Package and verify
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
+          zip -qr jscad-linux-x64.zip jscad-runtime
+          unzip -tq jscad-linux-x64.zip
+          sha256sum jscad-linux-x64.zip > jscad-linux-x64.sha256
 
-          FILE="node-${NODE_VERSION}-linux-x64.tar.xz"
-
-          tar -xJf "downloads/${FILE}" \
-            --strip-components=2 \
-            -C output \
-            "node-${NODE_VERSION}-linux-x64/bin/node"
-
-          test -f output/node
-          chmod 755 output/node
-
-      - name: Optimize executable
-        shell: bash
-        run: |
-          set -e
-
-          # Remove unnecessary symbol information.
-          strip --strip-unneeded output/node
-
-          chmod 755 output/node
-
-      - name: Verify Node.js executable
-        shell: bash
-        run: |
-          set -e
-
-          output/node --version
-
-          output/node -e "
-            console.log('Node.js:', process.version);
-            console.log('Platform:', process.platform);
-            console.log('Architecture:', process.arch);
-
-            if (process.platform !== 'linux' ||
-                process.arch !== 'x64') {
-              process.exit(1);
-            }
-          "
-
-      - name: Check shared library dependencies
-        shell: bash
-        run: |
-          set -e
-
-          ldd output/node | tee output/DEPENDENCIES.txt
-
-          if grep -q "not found" output/DEPENDENCIES.txt; then
-            echo "Missing system libraries detected."
-            exit 1
-          fi
-
-      - name: Create minimal ZIP
-        shell: bash
-        run: |
-          set -e
-
-          cd output
-
-          zip -9 node-linux-x64.zip node
-
-          unzip -tq node-linux-x64.zip
-
-          mkdir -p verify
-          unzip -q node-linux-x64.zip -d verify
-
-          chmod 755 verify/node
-
-          ./verify/node --version
-
-          test "$(find verify -type f | wc -l)" -eq 1
-
-          echo "Minimal executable archive verified."
-
-      - name: Generate SHA256
-        shell: bash
-        run: |
-          cd output
-
-          sha256sum node-linux-x64.zip \
-            > node-linux-x64.sha256
-
-      - name: Check package size
-        shell: bash
-        run: |
-          SIZE=$(stat -c%s output/node-linux-x64.zip)
-
-          echo "Final ZIP size:"
-          ls -lh output/node-linux-x64.zip
-
-          echo "Size in bytes: $SIZE"
-
-          if [ "$SIZE" -ge $((45 * 1024 * 1024)) ]; then
-            echo "ERROR: Runtime exceeds 45 MB."
-            exit 1
-          fi
-
-          echo "Runtime is below 45 MB."
-
-      - name: Upload Node.js Binary
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Node-Binary-Linux-x64
+          name: JSCAD-Linux-x64
           path: |
-            output/node-linux-x64.zip
-            output/node-linux-x64.sha256
-            output/DEPENDENCIES.txt
+            jscad-linux-x64.zip
+            jscad-linux-x64.sha256
           compression-level: 0
           retention-days: 14
